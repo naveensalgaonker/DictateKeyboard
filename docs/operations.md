@@ -20,3 +20,7 @@ version detection for this app if it reports wrong updates).
 
 **Backup:** the signing key and its password. GitHub secrets cannot be read back. If both copies are lost, a new key
 works only after uninstalling the app.
+The owner's copy is in `C:\0. Projects\Data\DictateKeyboard` (key, password file, README).
+
+**"1 commit ahead, many behind" on GitHub** is normal for `automation`: it shares no history with the app. Do not press
+*Sync fork* or *Update branch* there; `main` is the branch that follows upstream.

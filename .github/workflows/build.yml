@@ -1,0 +1,154 @@
+name: Build and release
+
+# Polls upstream, and when its app code changed: builds, signs and publishes an APK as a release here.
+# Upstream cannot notify this repository, so a schedule is the trigger. See docs/README.md.
+on:
+  schedule:
+    - cron: "30 1 * * 1" # Monday 01:30 UTC = 07:00 India time
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if nothing changed since the last release
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build-and-release
+
+env:
+  UPSTREAM: DevEmperor/DictateKeyboard
+  UPSTREAM_BRANCH: main
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write # re-enable the schedule (GitHub pauses it after 60 days without activity)
+      contents: write # fast-forward the main branch
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      sha: ${{ steps.decide.outputs.sha }}
+      previous: ${{ steps.decide.outputs.previous }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Keep the schedule alive
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+      - name: Sync this repository's main branch with upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The build reads upstream directly, so a failed sync must not stop it.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch="$UPSTREAM_BRANCH" --jq .message ||
+            echo "::warning::main was not synced. If upstream changed a workflow file, press 'Sync fork' on the main branch once."
+      - name: Decide whether to build
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: bash scripts/decide.sh
+
+  # Runs upstream's code, so it gets no secrets and no write access.
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      # beta = "Dictate Beta", installs next to the Play Store app. release = replaces it.
+      VARIANT: ${{ vars.BUILD_VARIANT || 'beta' }}
+    steps:
+      - name: Check out upstream
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            src/**/*.gradle.kts
+            src/gradle/*.toml
+            src/gradle/wrapper/gradle-wrapper.properties
+      - name: Install the NDK and CMake versions upstream pins
+        working-directory: src
+        run: |
+          version() { sed -nE "s/^$1 *= *\"(.*)\".*/\1/p" gradle/tools.versions.toml; }
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail # `yes` ends with SIGPIPE
+          yes | "$sdkmanager" --licenses > /dev/null
+          set -o pipefail
+          "$sdkmanager" "ndk;$(version ndk)" "cmake;$(version cmake)" "build-tools;$(version buildTools)" > /dev/null
+      - name: Restore the translation library
+        id: bergamot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src/app/src/main/jniLibs/arm64-v8a/libdictate_bergamot.so
+          key: bergamot-${{ hashFiles('src/tools/bergamot/**', 'src/gradle/tools.versions.toml') }}
+      - name: Build the translation library
+        if: steps.bergamot.outputs.cache-hit != 'true'
+        working-directory: src
+        run: bash tools/bergamot/build-android.sh
+      - name: Fetch the speech libraries
+        working-directory: src
+        run: bash tools/fetch-sherpa-onnx.sh
+      - name: Build the APK
+        working-directory: src
+        run: |
+          case "$VARIANT" in
+            beta) task=assembleBeta ;;
+            release) task=assembleRelease ;;
+            *) echo "::error::BUILD_VARIANT must be beta or release"; exit 1 ;;
+          esac
+          ./gradlew ":app:$task" --no-daemon --stacktrace
+          mkdir -p "$RUNNER_TEMP/apk"
+          cp "app/build/outputs/apk/$VARIANT/app-$VARIANT-unsigned.apk" "$RUNNER_TEMP/apk/unsigned.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-apk
+          path: ${{ runner.temp }}/apk/unsigned.apk
+          retention-days: 3
+          if-no-files-found: error
+
+  # Has the signing key, so it runs only this repository's own scripts.
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-apk
+      - name: Sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE_BASE64" ] || { echo "::error::Secret KEYSTORE_BASE64 is missing, see docs/setup.md"; exit 1; }
+          trap 'rm -f "$RUNNER_TEMP/key.p12"' EXIT
+          base64 -d <<< "$KEYSTORE_BASE64" > "$RUNNER_TEMP/key.p12"
+          KEYSTORE="$RUNNER_TEMP/key.p12" bash scripts/sign.sh unsigned.apk signed.apk
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.check.outputs.sha }}
+          PREVIOUS: ${{ needs.check.outputs.previous }}
+        run: bash scripts/publish.sh signed.apk
